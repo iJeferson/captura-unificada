@@ -7,7 +7,7 @@
  * @module window/window.manager
  */
 
-const { app, BrowserWindow, WebContentsView, session, Menu } = require("electron");
+const { app, BrowserWindow, WebContentsView, session, Menu, shell } = require("electron");
 const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
@@ -15,6 +15,8 @@ const config = require("../config/app.config");
 const logger = require("../utils/logger");
 const { initUpdater } = require("../services/updater.service");
 const connectivityService = require("../services/connectivity.service");
+const bccOverlay = require("../services/bcc-overlay.service");
+const { protocoloParaAbrirNoWindows } = require("../services/protocolo-externo");
 const sessionDownloads = require("../services/session-downloads");
 const EXTERNAL_WINDOW_BACKGROUND_COLOR = "#ffffff";
 
@@ -39,6 +41,16 @@ let sistemaIniciado = false;
 let processandoTroca = false;
 let processandoTrocaTimer = null;
 let currentSidebarWidth = config.SIDEBAR_WIDTH_EXPANDED;
+/**
+ * Botão de expandir. O site embutido cobre o HTML da janela, então o botão
+ * vive numa WebContentsView irmã, por cima do conteúdo, sem reservar faixa.
+ */
+let sidebarToggleView = null;
+let sidebarToggleReady = false;
+let sidebarToggleWanted = false;
+let sidebarTheme = "dark";
+const SIDEBAR_TOGGLE_SIZE = 40;
+const SIDEBAR_TOGGLE_MARGIN = 12;
 let currentSistema = null;
 /** URL da última página carregada no contentView (para restauração após queda de rede). */
 let lastLoadedUrl = null;
@@ -50,6 +62,29 @@ let contentEmbedTopInset = 0;
 /** Handler reutilizado em pop-ups e na janela de PDF (definido em criarJanela). */
 let popupOpenHandlerRef = null;
 const PRINT_WINDOW_TITLE = "Captura Unificada - Imprimir";
+
+const protocolosEntregues = new Map();
+
+/**
+ * Entrega ao Windows o mesmo protocolo que o Chrome abre ao iniciar a digital.
+ * O Chromium embutido pede permissão e também pode chegar aqui pelo window.open.
+ * @param {string} url
+ * @returns {boolean}
+ */
+function abrirProtocoloNoWindows(url) {
+  const alvo = protocoloParaAbrirNoWindows(url);
+  if (!alvo) return false;
+  const agora = Date.now();
+  const anterior = protocolosEntregues.get(alvo) || 0;
+  if (agora - anterior < 1500) return true;
+  protocolosEntregues.set(alvo, agora);
+  shell.openExternal(alvo).then(() => {
+    logger.logInfo("PROTOCOLO_WINDOWS", `Protocolo entregue ao Windows: ${alvo}`);
+  }).catch((err) => {
+    logger.logWarn("PROTOCOLO_WINDOWS_FAILED", err?.message || `falha ao abrir ${alvo}`);
+  });
+  return true;
+}
 
 function isAllowedChildWindowUrl(url) {
   if (url === undefined || url === null) return true;
@@ -164,6 +199,69 @@ function ajustarView() {
   contentView.setBounds(bounds);
 }
 
+/**
+ * Um sistema não abriu. A rede do posto continua válida para os outros.
+ * @param {string} validatedURL
+ */
+function codigoPelaMensagem(msg) {
+  if (msg.includes("ERR_INTERNET_DISCONNECTED")) return -106;
+  if (msg.includes("ERR_PROXY_CONNECTION_FAILED")) return -130;
+  if (msg.includes("ERR_NAME_NOT_RESOLVED") || msg.includes("ERR_NAME_RESOLUTION_FAILED")) return -105;
+  if (msg.includes("ERR_CONNECTION_REFUSED")) return -102;
+  if (msg.includes("ERR_CONNECTION_TIMED_OUT") || msg.includes("ERR_TIMED_OUT")) return -118;
+  if (msg.includes("ERR_ADDRESS_UNREACHABLE")) return -109;
+  if (msg.includes("ERR_CONNECTION_RESET")) return -101;
+  if (msg.includes("ERR_CONNECTION_FAILED")) return -104;
+  if (msg.includes("ERR_BLOCKED_BY_ADMINISTRATOR")) return -22;
+  if (msg.includes("ERR_TUNNEL_CONNECTION_FAILED")) return -111;
+  if (msg.includes("ERR_FAILED")) return -2;
+  return null;
+}
+
+/**
+ * @param {number} errorCode
+ * @param {string} url
+ * @returns {boolean} true se a falha foi tratada
+ */
+function tratarFalhaDeAbertura(errorCode, url) {
+  if (!connectivityService.ehDestinoInalcancavel(errorCode)) return false;
+  if (connectivityService.ehQuedaGeral(errorCode)) {
+    connectivityService.confirmarRede().then((redeOk) => {
+      if (!redeOk) showOfflineFallbackUI();
+      else showSistemaIndisponivel(url);
+    });
+    return true;
+  }
+  showSistemaIndisponivel(url);
+  return true;
+}
+
+function showSistemaIndisponivel(validatedURL) {
+  try {
+    if (contentView) {
+      contentView.setVisible(false);
+      const b = getContentBounds();
+      if (b) contentView.setBounds({ x: b.x, y: b.y, width: 0, height: 0 });
+    }
+    resetProcessandoTroca();
+    enviarLoadFinished(null);
+
+    let host = "";
+    try {
+      host = new URL(validatedURL).host;
+    } catch (_) {}
+    logger.logWarn(
+      "SISTEMA_INDISPONIVEL",
+      `O endereço não respondeu. Os outros sistemas seguem disponíveis: ${host || "desconhecido"}`
+    );
+
+    const wc = mainWindow?.webContents;
+    if (wc && !wc.isDestroyed()) wc.send("content-sistema-indisponivel");
+  } catch (err) {
+    logger.logError(err);
+  }
+}
+
 function showOfflineFallbackUI() {
   try {
     if (currentSistema) sistemaAntesDaQueda = currentSistema;
@@ -206,8 +304,13 @@ function resetProcessandoTroca() {
   }
 }
 
-function enviarLoadFinished(sistema) {
+function aplicarSistemaAtual(sistema) {
   currentSistema = sistema;
+  bccOverlay.observarSistema(sistema);
+}
+
+function enviarLoadFinished(sistema) {
+  aplicarSistemaAtual(sistema);
   if (sistema) sistemaAntesDaQueda = null;
   resetProcessandoTroca();
   updateMainWindowTitle();
@@ -277,6 +380,7 @@ function openOrFocusAtendeWindow(url) {
   });
 
   atendeWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (abrirProtocoloNoWindows(url)) return { action: "deny" };
     atendeWindow.loadURL(url);
     return { action: "deny" };
   });
@@ -307,6 +411,55 @@ function openOrFocusAtendeWindow(url) {
 const CHROME_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+/** O BCC escuta em loopback. `local-network` sozinho não cobre 127.0.0.1. */
+const PERMISSOES_REDE_LOCAL = new Set([
+  "local-network",
+  "local-network-access",
+  "loopback-network",
+]);
+
+function permissaoRedeLocal(permission) {
+  return PERMISSOES_REDE_LOCAL.has(permission);
+}
+
+/**
+ * O clique em iniciar a digital pede para abrir o protocolo do BCC.
+ * Sem este aceite o Chromium engole a chamada e o BCC.exe não sobe.
+ * @param {string} permission
+ * @param {{ externalURL?: string } | undefined} details
+ * @param {(concedida: boolean) => void} callback
+ */
+function responderAberturaExterna(permission, details, callback) {
+  if (permission !== "openExternal") return false;
+  const url = details && details.externalURL;
+  callback(!url || Boolean(protocoloParaAbrirNoWindows(url)));
+  return true;
+}
+
+/**
+ * A página do SMART é HTTPS pública. Sem esta política o Chromium nega
+ * o acesso a 127.0.0.1 e o NIMBA mostra "Não foi possível conectar com BCC".
+ * @param {Record<string, string[]>} headers
+ */
+function liberarPoliticaRedeLocal(headers) {
+  const features = ["loopback-network", "local-network", "local-network-access"];
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === "permissions-policy");
+  if (!key) {
+    headers["Permissions-Policy"] = [features.map((feature) => `${feature}=*`).join(", ")];
+    return;
+  }
+  let value = String((headers[key] || []).join(", "));
+  for (const feature of features) {
+    const re = new RegExp(`(^|,)\\s*${feature}\\s*=\\s*(\\([^)]*\\)|\\*|\\w+)`, "i");
+    if (re.test(value)) {
+      value = value.replace(re, `$1 ${feature}=*`);
+    } else {
+      value = `${value}${value.trim() ? ", " : ""}${feature}=*`;
+    }
+  }
+  headers[key] = [value.replace(/\s+/g, " ").trim()];
+}
+
 function configurarSessaoPontoRenova() {
   const s = session.fromPartition(config.SESSION_PARTITION_PONTO_RENOVA);
   s.setUserAgent(CHROME_USER_AGENT);
@@ -322,12 +475,14 @@ function configurarSessaoPontoRenova() {
     }
   );
   s.setPermissionRequestHandler((_wc, permission, callback, details) => {
-    if (permission === "local-network") { callback(true); return; }
+    if (responderAberturaExterna(permission, details, callback)) return;
+    if (permissaoRedeLocal(permission)) { callback(true); return; }
     const url = details?.requestingUrl || "";
     callback(permission === "geolocation" && url.includes("pontomais.com.br"));
   });
   s.setPermissionCheckHandler((wc, permission) => {
-    if (permission === "local-network") return true;
+    if (permission === "openExternal") return true;
+    if (permissaoRedeLocal(permission)) return true;
     return permission === "geolocation" && (wc?.getURL?.() || "").includes("pontomais.com.br");
   });
   sessionDownloads.registerSessionDownloadHandler(s, getMainWindowRef);
@@ -366,6 +521,7 @@ function openOrFocusPontoRenovaWindow() {
     },
   });
   pontoRenovaWindow.webContents.setWindowOpenHandler(({ url: u }) => {
+    if (abrirProtocoloNoWindows(u)) return { action: "deny" };
     pontoRenovaWindow.loadURL(u);
     return { action: "deny" };
   });
@@ -430,7 +586,7 @@ function tentarRestaurarAposReconexao() {
   const sistema = sistemaAntesDaQueda;
   sistemaAntesDaQueda = null;
 
-  currentSistema = sistema;
+  aplicarSistemaAtual(sistema);
   sistemaIniciado = true;
 
   if (!contentView?.webContents) return;
@@ -476,9 +632,13 @@ function criarJanela(iconPathParam) {
   );
 
   mainWindow.on("closed", () => {
+    sidebarToggleView = null;
+    sidebarToggleReady = false;
+    sidebarToggleWanted = false;
     mainWindow = null;
     contentView = null;
     connectivityService.reset();
+    bccOverlay.parar();
   });
 
   mainWindow.once("ready-to-show", () => {
@@ -509,10 +669,12 @@ function criarJanela(iconPathParam) {
       contextIsolation: true,
       sandbox: true,
       webSecurity: false,
+      allowRunningInsecureContent: true,
     },
   });
 
   const capturaSession = session.fromPartition(config.SESSION_PARTITION);
+  bccOverlay.anexarNaSessao(capturaSession);
   const chromeUserAgent =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
   capturaSession.setUserAgent(chromeUserAgent);
@@ -531,6 +693,7 @@ function criarJanela(iconPathParam) {
   const LOCAL_NET_RE = /^https?:\/\/(localhost|127\.\d|10\.\d|192\.168\.\d|172\.(1[6-9]|2\d|3[0-1])\.)/i;
   capturaSession.webRequest.onHeadersReceived((details, callback) => {
     const headers = { ...details.responseHeaders };
+    liberarPoliticaRedeLocal(headers);
     if (LOCAL_NET_RE.test(details.url)) {
       headers["Access-Control-Allow-Private-Network"] = ["true"];
       headers["Access-Control-Allow-Origin"] = ["*"];
@@ -546,16 +709,18 @@ function criarJanela(iconPathParam) {
 
   const allowGeolocationFor = (url) => typeof url === "string" && url.includes("pontomais.com.br");
   capturaSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
+    if (responderAberturaExterna(permission, details, callback)) return;
     if (permission === "geolocation" && allowGeolocationFor(details?.requestingUrl)) {
       callback(true);
-    } else if (permission === "local-network") {
+    } else if (permissaoRedeLocal(permission)) {
       callback(true);
     } else {
       callback(false);
     }
   });
   capturaSession.setPermissionCheckHandler((webContents, permission, _checkingDetails) => {
-    if (permission === "local-network") return true;
+    if (permission === "openExternal") return true;
+    if (permissaoRedeLocal(permission)) return true;
     if (permission === "geolocation") {
       const url = webContents?.getURL?.() || "";
       return allowGeolocationFor(url);
@@ -567,6 +732,9 @@ function criarJanela(iconPathParam) {
 
   function makeWindowOpenHandler() {
     return ({ url }) => {
+      if (abrirProtocoloNoWindows(url)) {
+        return { action: "deny" };
+      }
       if (!isAllowedChildWindowUrl(url)) {
         return { action: "deny" };
       }
@@ -591,6 +759,7 @@ function criarJanela(iconPathParam) {
             contextIsolation: true,
             sandbox: true,
             webSecurity: false,
+            allowRunningInsecureContent: true,
             backgroundThrottling: false,
           },
         },
@@ -623,25 +792,19 @@ function criarJanela(iconPathParam) {
   });
 
   /* Falha de carregamento do frame principal.
-   * -3 (ERR_ABORTED) é ignorado pois indica redirect — nova navegação segue automaticamente.
-   * Erros de rede: modo offline completo (esconde contentView, mostra placeholder).
-   * Outros erros (SSL, timeout HTTP, etc.): apenas desbloqueia a UI sem ativar modo offline. */
-  function onContentLoadFailed(_event, errorCode, errorDescription, validatedURL, isMainFrame) {
+   * -3 (ERR_ABORTED) é redirect. Um sistema bloqueado no posto não vira "sem internet":
+   * a queda geral só entra se a sonda dos outros sistemas também falhar. */
+  function onContentLoadFailed(_event, errorCode, _errorDescription, validatedURL, isMainFrame) {
     if (!isMainFrame) return;
     if (validatedURL === "about:blank" || (typeof validatedURL === "string" && !validatedURL.trim())) return;
     if (errorCode === -3) return;
 
-    const isNetErr = connectivityService.isNetworkError(errorCode);
+    if (tratarFalhaDeAbertura(errorCode, validatedURL)) return;
 
-    if (!isNetErr) {
-      resetProcessandoTroca();
-      if (mainWindow?.webContents && !mainWindow.webContents.isDestroyed()) {
-        mainWindow.webContents.send("load-finished", null);
-      }
-      return;
+    resetProcessandoTroca();
+    if (mainWindow?.webContents && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send("load-finished", null);
     }
-
-    showOfflineFallbackUI();
   }
   contentView.webContents.on("did-fail-provisional-load", onContentLoadFailed);
   contentView.webContents.on("did-fail-load", onContentLoadFailed);
@@ -692,7 +855,13 @@ function criarJanela(iconPathParam) {
 
   mainWindow.contentView.addChildView(contentView);
   contentView.setVisible(false);
-  mainWindow.on("resize", ajustarView);
+  const relayout = () => {
+    ajustarView();
+    if (sidebarToggleWanted) positionSidebarToggleView();
+  };
+  mainWindow.on("resize", relayout);
+  mainWindow.on("maximize", relayout);
+  mainWindow.on("unmaximize", relayout);
 
   mainWindow.once("ready-to-show", () => {
     const b = bounds();
@@ -737,6 +906,86 @@ function getActiveWebContents() {
   return contentView?.webContents;
 }
 
+function hideSidebarToggle() {
+  if (!sidebarToggleView) return;
+  sidebarToggleView.setVisible(false);
+  sidebarToggleView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+}
+
+function positionSidebarToggleView() {
+  if (!sidebarToggleView || !mainWindow || mainWindow.isDestroyed()) return;
+  const { height } = mainWindow.getContentBounds();
+  const y = Math.round(Math.max(SIDEBAR_TOGGLE_MARGIN, (height - SIDEBAR_TOGGLE_SIZE) / 2));
+  sidebarToggleView.setBounds({
+    x: SIDEBAR_TOGGLE_MARGIN,
+    y,
+    width: SIDEBAR_TOGGLE_SIZE,
+    height: SIDEBAR_TOGGLE_SIZE,
+  });
+}
+
+function ensureSidebarToggleView() {
+  if (sidebarToggleView || !mainWindow || mainWindow.isDestroyed()) return sidebarToggleView;
+  const view = new WebContentsView({
+    webPreferences: {
+      preload: path.join(__dirname, "..", "..", "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  view.setBackgroundColor("#00000000");
+  view.webContents.on("did-finish-load", () => {
+    sidebarToggleReady = true;
+    if (sidebarToggleWanted) revealSidebarToggle();
+  });
+  view.webContents.on("did-fail-load", (_event, errorCode, errorDescription, _url, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3) return;
+    logger.logWarn(
+      "SIDEBAR_TOGGLE_FAILED",
+      `Botão flutuante não carregou (${errorCode} ${errorDescription || ""}). Menu expandido de novo.`
+    );
+    sidebarToggleWanted = false;
+    hideSidebarToggle();
+    currentSidebarWidth = config.SIDEBAR_WIDTH_EXPANDED;
+    ajustarView();
+    const win = mainWindow;
+    if (win?.webContents && !win.webContents.isDestroyed()) win.webContents.send("sidebar-expand-request");
+  });
+  view.webContents.loadFile(path.join(__dirname, "..", "..", "ui", "sidebar-toggle.html"));
+  mainWindow.contentView.addChildView(view);
+  view.setVisible(false);
+  sidebarToggleView = view;
+  return view;
+}
+
+function revealSidebarToggle() {
+  if (!sidebarToggleWanted || !sidebarToggleReady || !mainWindow || mainWindow.isDestroyed()) return;
+  const view = sidebarToggleView;
+  if (!view) return;
+  mainWindow.contentView.addChildView(view);
+  positionSidebarToggleView();
+  if (!view.webContents.isDestroyed()) view.webContents.send("sidebar-toggle-theme", sidebarTheme);
+  view.setVisible(true);
+}
+
+/**
+ * Mostra ou esconde o botão flutuante de expandir.
+ * Com a sidebar recolhida a view embutida ocupa x=0; o botão fica por cima do site.
+ * @param {boolean} collapsed
+ * @param {"dark"|"light"} [theme]
+ */
+function syncSidebarToggleOverlay(collapsed, theme) {
+  sidebarToggleWanted = Boolean(collapsed);
+  if (theme === "light" || theme === "dark") sidebarTheme = theme;
+  if (!sidebarToggleWanted) {
+    hideSidebarToggle();
+    return;
+  }
+  ensureSidebarToggleView();
+  revealSidebarToggle();
+}
+
 module.exports = {
   criarJanela,
   ajustarView,
@@ -761,7 +1010,7 @@ module.exports = {
   getSistemaIniciado: () => sistemaIniciado,
   setSistemaIniciado: (v) => (sistemaIniciado = v),
   getCurrentSistema: () => currentSistema,
-  setCurrentSistema: (s) => (currentSistema = s),
+  setCurrentSistema: (s) => aplicarSistemaAtual(s),
   getProcessandoTroca: () => processandoTroca,
   setProcessandoTroca: (v) => {
     processandoTroca = v;
@@ -781,23 +1030,15 @@ module.exports = {
     }
   },
   setCurrentSidebarWidth: (w) => (currentSidebarWidth = w),
+  syncSidebarToggleOverlay,
   setContentViewVisible: (v) => contentView && (contentView.setVisible(v)),
   reloadContentView: () => contentView?.webContents?.reload(),
   reloadActiveView: () => getActiveWebContents()?.reload(),
   loadContentViewUrl: (url) => {
     lastLoadedUrl = url;
     contentView?.webContents?.loadURL(url).catch((err) => {
-      const msg = String(err?.message || "");
-      const isNetErr =
-        msg.includes("ERR_INTERNET_DISCONNECTED") ||
-        msg.includes("ERR_NAME_NOT_RESOLVED") ||
-        msg.includes("ERR_CONNECTION_REFUSED") ||
-        msg.includes("ERR_CONNECTION_TIMED_OUT") ||
-        msg.includes("ERR_ADDRESS_UNREACHABLE");
-      if (isNetErr) {
-        showOfflineFallbackUI();
-        return;
-      }
+      const code = codigoPelaMensagem(String(err?.message || ""));
+      if (code != null && tratarFalhaDeAbertura(code, url)) return;
       logger.logError(err);
     });
   },
