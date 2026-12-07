@@ -683,7 +683,8 @@ function iniciarBCC() {
       cwd: bccDir,
       detached: true,
       stdio: "ignore",
-      windowsHide: true,
+      // A janela de captura precisa aparecer por cima do aplicativo.
+      windowsHide: false,
     });
     child.once("error", (err) => {
       logger.logWarn("BCC_START_FAILED", err?.message || "falha ao iniciar BCC");

@@ -15,6 +15,7 @@ const config = require("../config/app.config");
 const logger = require("../utils/logger");
 const { initUpdater } = require("../services/updater.service");
 const connectivityService = require("../services/connectivity.service");
+const bccOverlay = require("../services/bcc-overlay.service");
 const sessionDownloads = require("../services/session-downloads");
 const EXTERNAL_WINDOW_BACKGROUND_COLOR = "#ffffff";
 
@@ -279,8 +280,13 @@ function resetProcessandoTroca() {
   }
 }
 
-function enviarLoadFinished(sistema) {
+function aplicarSistemaAtual(sistema) {
   currentSistema = sistema;
+  bccOverlay.observarSistema(sistema);
+}
+
+function enviarLoadFinished(sistema) {
+  aplicarSistemaAtual(sistema);
   if (sistema) sistemaAntesDaQueda = null;
   resetProcessandoTroca();
   updateMainWindowTitle();
@@ -538,7 +544,7 @@ function tentarRestaurarAposReconexao() {
   const sistema = sistemaAntesDaQueda;
   sistemaAntesDaQueda = null;
 
-  currentSistema = sistema;
+  aplicarSistemaAtual(sistema);
   sistemaIniciado = true;
 
   if (!contentView?.webContents) return;
@@ -590,6 +596,7 @@ function criarJanela(iconPathParam) {
     mainWindow = null;
     contentView = null;
     connectivityService.reset();
+    bccOverlay.parar();
   });
 
   mainWindow.once("ready-to-show", () => {
@@ -625,6 +632,7 @@ function criarJanela(iconPathParam) {
   });
 
   const capturaSession = session.fromPartition(config.SESSION_PARTITION);
+  bccOverlay.anexarNaSessao(capturaSession);
   const chromeUserAgent =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
   capturaSession.setUserAgent(chromeUserAgent);
@@ -955,7 +963,7 @@ module.exports = {
   getSistemaIniciado: () => sistemaIniciado,
   setSistemaIniciado: (v) => (sistemaIniciado = v),
   getCurrentSistema: () => currentSistema,
-  setCurrentSistema: (s) => (currentSistema = s),
+  setCurrentSistema: (s) => aplicarSistemaAtual(s),
   getProcessandoTroca: () => processandoTroca,
   setProcessandoTroca: (v) => {
     processandoTroca = v;
