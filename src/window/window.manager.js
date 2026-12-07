@@ -7,7 +7,7 @@
  * @module window/window.manager
  */
 
-const { app, BrowserWindow, WebContentsView, session, Menu } = require("electron");
+const { app, BrowserWindow, WebContentsView, session, Menu, shell } = require("electron");
 const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
@@ -16,6 +16,7 @@ const logger = require("../utils/logger");
 const { initUpdater } = require("../services/updater.service");
 const connectivityService = require("../services/connectivity.service");
 const bccOverlay = require("../services/bcc-overlay.service");
+const { protocoloParaAbrirNoWindows } = require("../services/protocolo-externo");
 const sessionDownloads = require("../services/session-downloads");
 const EXTERNAL_WINDOW_BACKGROUND_COLOR = "#ffffff";
 
@@ -61,6 +62,29 @@ let contentEmbedTopInset = 0;
 /** Handler reutilizado em pop-ups e na janela de PDF (definido em criarJanela). */
 let popupOpenHandlerRef = null;
 const PRINT_WINDOW_TITLE = "Captura Unificada - Imprimir";
+
+const protocolosEntregues = new Map();
+
+/**
+ * Entrega ao Windows o mesmo protocolo que o Chrome abre ao iniciar a digital.
+ * O Chromium embutido pede permissão e também pode chegar aqui pelo window.open.
+ * @param {string} url
+ * @returns {boolean}
+ */
+function abrirProtocoloNoWindows(url) {
+  const alvo = protocoloParaAbrirNoWindows(url);
+  if (!alvo) return false;
+  const agora = Date.now();
+  const anterior = protocolosEntregues.get(alvo) || 0;
+  if (agora - anterior < 1500) return true;
+  protocolosEntregues.set(alvo, agora);
+  shell.openExternal(alvo).then(() => {
+    logger.logInfo("PROTOCOLO_WINDOWS", `Protocolo entregue ao Windows: ${alvo}`);
+  }).catch((err) => {
+    logger.logWarn("PROTOCOLO_WINDOWS_FAILED", err?.message || `falha ao abrir ${alvo}`);
+  });
+  return true;
+}
 
 function isAllowedChildWindowUrl(url) {
   if (url === undefined || url === null) return true;
@@ -356,6 +380,7 @@ function openOrFocusAtendeWindow(url) {
   });
 
   atendeWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (abrirProtocoloNoWindows(url)) return { action: "deny" };
     atendeWindow.loadURL(url);
     return { action: "deny" };
   });
@@ -398,6 +423,20 @@ function permissaoRedeLocal(permission) {
 }
 
 /**
+ * O clique em iniciar a digital pede para abrir o protocolo do BCC.
+ * Sem este aceite o Chromium engole a chamada e o BCC.exe não sobe.
+ * @param {string} permission
+ * @param {{ externalURL?: string } | undefined} details
+ * @param {(concedida: boolean) => void} callback
+ */
+function responderAberturaExterna(permission, details, callback) {
+  if (permission !== "openExternal") return false;
+  const url = details && details.externalURL;
+  callback(!url || Boolean(protocoloParaAbrirNoWindows(url)));
+  return true;
+}
+
+/**
  * A página do SMART é HTTPS pública. Sem esta política o Chromium nega
  * o acesso a 127.0.0.1 e o NIMBA mostra "Não foi possível conectar com BCC".
  * @param {Record<string, string[]>} headers
@@ -436,11 +475,13 @@ function configurarSessaoPontoRenova() {
     }
   );
   s.setPermissionRequestHandler((_wc, permission, callback, details) => {
+    if (responderAberturaExterna(permission, details, callback)) return;
     if (permissaoRedeLocal(permission)) { callback(true); return; }
     const url = details?.requestingUrl || "";
     callback(permission === "geolocation" && url.includes("pontomais.com.br"));
   });
   s.setPermissionCheckHandler((wc, permission) => {
+    if (permission === "openExternal") return true;
     if (permissaoRedeLocal(permission)) return true;
     return permission === "geolocation" && (wc?.getURL?.() || "").includes("pontomais.com.br");
   });
@@ -480,6 +521,7 @@ function openOrFocusPontoRenovaWindow() {
     },
   });
   pontoRenovaWindow.webContents.setWindowOpenHandler(({ url: u }) => {
+    if (abrirProtocoloNoWindows(u)) return { action: "deny" };
     pontoRenovaWindow.loadURL(u);
     return { action: "deny" };
   });
@@ -667,6 +709,7 @@ function criarJanela(iconPathParam) {
 
   const allowGeolocationFor = (url) => typeof url === "string" && url.includes("pontomais.com.br");
   capturaSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
+    if (responderAberturaExterna(permission, details, callback)) return;
     if (permission === "geolocation" && allowGeolocationFor(details?.requestingUrl)) {
       callback(true);
     } else if (permissaoRedeLocal(permission)) {
@@ -676,6 +719,7 @@ function criarJanela(iconPathParam) {
     }
   });
   capturaSession.setPermissionCheckHandler((webContents, permission, _checkingDetails) => {
+    if (permission === "openExternal") return true;
     if (permissaoRedeLocal(permission)) return true;
     if (permission === "geolocation") {
       const url = webContents?.getURL?.() || "";
@@ -688,6 +732,9 @@ function criarJanela(iconPathParam) {
 
   function makeWindowOpenHandler() {
     return ({ url }) => {
+      if (abrirProtocoloNoWindows(url)) {
+        return { action: "deny" };
+      }
       if (!isAllowedChildWindowUrl(url)) {
         return { action: "deny" };
       }
